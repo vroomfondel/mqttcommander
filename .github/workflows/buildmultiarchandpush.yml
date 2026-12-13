@@ -34,6 +34,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
     if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    # job level: a skipped run (failed tests) must not cancel a running build; a newer build cancels an older one
+    concurrency:
+      group: ${{ github.workflow }}
+      cancel-in-progress: true
     steps:
       # Get the repository's code
       # NOTE: not really needed since build-push-action uses the "Git context"

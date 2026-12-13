@@ -69,9 +69,7 @@ class TasmotaTimerConfig(BaseModel):
     # 3 = RULE/BLINK
     # If the Tasmota Rules feature has been activated by compiling the code (activated by default in all pre-compiled Tasmota binaries), a rule with Clock#Timer=<timer> will be triggered if written and turned on by the user.
     # If Rules are not compiled, BLINK output using BlinkCount parameters.
-    action: Optional[Annotated[int, Field(ge=1, le=16)]] = Field(
-        None, validation_alias=AliasChoices("Action", "action")
-    )
+    action: Optional[Annotated[int, Field(ge=0, le=3)]] = Field(None, validation_alias=AliasChoices("Action", "action"))
 
     # {"Timer1":{"Enable":1,"Mode":0,"Time":"22:00","Window":0,"Days":"1111111","Repeat":1,"Output":1,"Action":0}}
 
@@ -231,7 +229,7 @@ class TasmotaDeviceConfig(BaseModel):
     setoption4: Optional[Literal["ON", "OFF"]] = Field(None, validation_alias=AliasChoices("SetOption4", "setoption4"))
     timer1: Optional[TasmotaTimerConfig] = Field(None, validation_alias=AliasChoices("Timer1", "timer1"))
     timer2: Optional[TasmotaTimerConfig] = Field(None, validation_alias=AliasChoices("Timer2", "timer2"))
-    timer3: Optional[TasmotaTimerConfig] = Field(None, validation_alias=AliasChoices("Timer2", "timer3"))
+    timer3: Optional[TasmotaTimerConfig] = Field(None, validation_alias=AliasChoices("Timer3", "timer3"))
     timer4: Optional[TasmotaTimerConfig] = Field(None, validation_alias=AliasChoices("Timer4", "timer4"))
     otaurl: Optional[HttpUrl] = Field(None, validation_alias=AliasChoices("otaurl", "ota_url"))
 
@@ -327,6 +325,8 @@ class TasmotaDevice(BaseModel):
         tasmota_rule2: Rule 2 configuration.
         tasmota_rule3: Rule 3 configuration.
         lwt_current_value: Last will testament value reported for device.
+        last_queried: When rules, timers and settings were last actually read from the live device.
+        stale: True if the queried data in this entry was carried over from an earlier snapshot.
     """
 
     # tasmota/discovery/x/config
@@ -337,6 +337,9 @@ class TasmotaDevice(BaseModel):
     tasmota_rule3: Optional[TasmotaRule] = None
 
     lwt_current_value: Optional[Literal["Online", "Offline"]] = None
+
+    last_queried: Optional[datetime] = None
+    stale: bool = False
 
     def is_online(self, lwt_online_default_value: str = "Online") -> bool:
         """Return whether the device is considered online.

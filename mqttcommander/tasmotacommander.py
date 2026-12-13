@@ -6,11 +6,13 @@ collecting the responses. It also includes helpers to persist and reload
 discovered devices as JSON files.
 """
 
+import copy
 import difflib
 import json
 import os
 import textwrap
 import threading
+import time
 
 from datetime import datetime, tzinfo
 from io import StringIO
@@ -31,6 +33,7 @@ from mqttcommander.models import (
     TasmotaDeviceSensors,
     TasmotaDevice,
     TasmotaTimeZoneDSTSTD,
+    TasmotaTimerConfig,
 )
 
 import loguru
@@ -55,6 +58,26 @@ TASMOTA_LWT_TOPIC_BEGIN: str = "tele/"
 TASMOTA_LWT_TOPIC_END: str = "LWT"
 
 
+_KNOWN_QUERY_COMMANDS: Set[str] = {
+    "RULE1",
+    "RULE2",
+    "RULE3",
+    "TIMEZONE",
+    "LATITUDE",
+    "LONGITUDE",
+    "TIMEDST",
+    "TIMESTD",
+    "TELEPERIOD",
+    "POWERDELTA1",
+    "SETOPTION4",
+    "TIMER1",
+    "TIMER2",
+    "TIMER3",
+    "TIMER4",
+    "OTAURL",
+}
+
+
 class MqttCommander:
     """Convenience wrapper around an MQTT client for Tasmota management.
 
@@ -72,6 +95,7 @@ class MqttCommander:
         topics: Active topic subscriptions used when reading retained data or looping.
         mqttclient: Underlying MQTT client wrapper.
         cmdsent: Internal flag indicating that a command was sent in current session.
+        responded_commands: Per device topic the commands answered during the last `send_cmds_to_online_tasmotas`.
     """
 
     logger: ClassVar["loguru.Logger"] = glogger.bind(classname=__qualname__)
@@ -105,6 +129,7 @@ class MqttCommander:
             ValueError: If neither mqttclient nor full connection settings are provided.
         """
         self.msg_topicname_startwith_drop_filter = msg_topicname_startwith_drop_filter
+        self.responded_commands: Dict[str, Set[str]] = {}
 
         if mqttclient is None and not all([host, port, username, password]):
             raise ValueError("Either mqttclient or all of host,port,username,password must be supplied")
@@ -242,19 +267,28 @@ class MqttCommander:
         to_be_used_commands: List[str] | None = None,
         values_to_send: List[List[str | float | dict | int] | None] | None = None,
         noisy: bool = True,
+        command_timeout_s: float = 10.0,
     ) -> List[TasmotaDevice]:
         """Send commands to all online Tasmota devices and collect responses.
+
+        A response only counts if a message on the RESULT or per-command topic is a dict that carries
+        the command's key (case-insensitive); unrelated messages are ignored. Unanswered, unknown or
+        unusable answers leave the field untouched and log a warning; they never raise. The commands a
+        device answered are recorded in ``self.responded_commands[topic]`` (reset on every call).
 
         Args:
             tasmotas: Devices to target.
             to_be_used_commands: Command names in order; defaults to a standard set.
             values_to_send: Parallel list of values per device (or ``None`` to query status).
             noisy: Enable high-level debug logging.
+            command_timeout_s: Total time per command to wait for a matching answer.
 
         Returns:
             list[TasmotaDevice]: The input list with updated fields populated from responses.
         """
         logger = self.__class__.logger.bind(skiplog=not noisy)
+        warn_logger = self.__class__.logger
+        self.responded_commands = {}
 
         to_be_used_commands = to_be_used_commands or [
             "RULE1",
@@ -351,6 +385,7 @@ class MqttCommander:
             logger.debug(f"{num}: {td.tasmota_config.topic} -> {vt=}")
 
             tzconfig: Dict = td.tasmota_config.timezoneconfig.model_dump() if td.tasmota_config.timezoneconfig else {}
+            responded: Set[str] = self.responded_commands.setdefault(str(td.tasmota_config.topic), set())
 
             for index, cmd in enumerate(to_be_used_commands):
                 to_send_value: None | str | float | dict = None
@@ -367,8 +402,7 @@ class MqttCommander:
                 cmd_res_topic: str = f"stat/{td.tasmota_config.topic}/{cmd_res}"
 
                 msg_received_cond: threading.Condition = threading.Condition()
-                # msg_received_bool: bool = False
-                resp_data: Dict[str, MWMqttMessage] = {}
+                received: List[MWMqttMessage] = []
 
                 def msg_received(msg: MWMqttMessage, userdata: Any) -> None:
                     """Callback for when an MQTT message is received.
@@ -380,98 +414,73 @@ class MqttCommander:
                     logger.debug(f"MSG Received :: {msg=} {userdata=}")
 
                     with msg_received_cond:
+                        received.append(msg)
                         msg_received_cond.notify_all()
-                        # msg_received_bool = True
-                        resp_data[msg.topic] = msg
 
-                # mq.set_on_msg_callback(msg_received, rettype="str")  # rettype="str" macht ein auto-try auf json-decode...
                 mq.add_message_callback(sub=result_topic, callback=msg_received, rettype="str")
                 mq.add_message_callback(sub=cmd_res_topic, callback=msg_received, rettype="str")
 
-                # td.tasmota_config.tp[0] -> cmnd
-                # td.tasmota_config.tp[1] ->stat
-                # td.tasmota_config.tp[1] ->tele
-
-                published_success: bool = mq.publish_one(topic=cmd_topic, value=to_send_value, timeout=5, rettype="str")
-                logger.debug(
-                    f"{cmd_topic} [{td.tasmota_config.device_name}] -> published {to_send_value=} -> {published_success=}"
-                )
-
-                if not published_success:
-                    logger.debug("SKIPPING since not properly published...")
-                    continue
-
-                with msg_received_cond:
-                    wait_success: bool = msg_received_cond.wait(timeout=10)
-                    logger.debug(f"MSG[{result_topic}] -> WaitingSuccess {wait_success=}")
-                    if not wait_success:
-                        logger.debug("SKIPPING since no msg received properly...")
-                        continue
-
-                    wait2: bool = msg_received_cond.wait_for(
-                        lambda: result_topic in resp_data or cmd_res_topic in resp_data, timeout=10
+                try:
+                    published_success: bool = mq.publish_one(
+                        topic=cmd_topic, value=to_send_value, timeout=5, rettype="str"
                     )
                     logger.debug(
-                        f"Waiting for {result_topic}|{cmd_res_topic} [{td.tasmota_config.device_name}] to be in resp_data: {wait2=}"
+                        f"{cmd_topic} [{td.tasmota_config.device_name}] -> published {to_send_value=} -> {published_success=}"
                     )
-                    if not wait2:
-                        logger.debug("SKIPPING since response not received properly...")
+
+                    if not published_success:
+                        warn_logger.warning(f"{td.tasmota_config.topic} {cmd}: not published, skipping")
                         continue
 
-                msg_me: MWMqttMessage | None = resp_data.get(result_topic, resp_data.get(cmd_res_topic, None))
-                logger.debug(f"{msg_me=}")
+                    answer = _wait_for_command_answer(
+                        msg_received_cond, received, cmd, time.monotonic() + command_timeout_s
+                    )
+                finally:
+                    mq.remove_message_callback(sub=result_topic)
+                    mq.remove_message_callback(sub=cmd_res_topic)
 
-                assert msg_me is not None and msg_me.value is not None and isinstance(msg_me.value, dict)
-
-                # {"Command":"Unknown"
-                if "Command" in msg_me.value and msg_me.value["Command"] == "Unknown":
-                    logger.debug("SKIPPING since command is not known to this DEVICE...")
-
-                    if result_topic in resp_data:
-                        del resp_data[result_topic]
-                    if cmd_res_topic in resp_data:
-                        del resp_data[cmd_res_topic]
-
+                if answer is None:
+                    warn_logger.warning(f"{td.tasmota_config.topic} {cmd}: no matching answer in {command_timeout_s}s")
                     continue
 
-                match cmd:
-                    case "RULE1":
-                        td.tasmota_rule1 = TasmotaRule(**msg_me.value["Rule1"])
-                    case "RULE2":
-                        td.tasmota_rule2 = TasmotaRule(**msg_me.value["Rule2"])
-                    case "RULE3":
-                        td.tasmota_rule3 = TasmotaRule(**msg_me.value["Rule3"])
-                    case "TIMEZONE" | "LATITUDE" | "LATITUDE" | "LONGITUDE" | "TIMEDST" | "TIMESTD":
-                        tzconfig.update(**msg_me.value)
-                    case "TELEPERIOD":
-                        td.tasmota_config.teleperiod = msg_me.value["TelePeriod"]
-                    case "POWERDELTA1":
-                        td.tasmota_config.powerdelta1 = msg_me.value["PowerDelta1"]
-                    case "SETOPTION4":
-                        td.tasmota_config.setoption4 = msg_me.value["SetOption4"]
-                    case "TIMER1":
-                        td.tasmota_config.timer1 = msg_me.value["Timer1"]
-                    case "TIMER2":
-                        td.tasmota_config.timer2 = msg_me.value["Timer2"]
-                    case "TIMER3":
-                        td.tasmota_config.timer3 = msg_me.value["Timer3"]
-                    case "TIMER4":
-                        td.tasmota_config.timer4 = msg_me.value["Timer4"]
-                    case "OTAURL":
-                        td.tasmota_config.otaurl = msg_me.value["OtaUrl"]
+                status, answer_key, answer_value = answer
+                if status == "unknown":
+                    warn_logger.warning(f"{td.tasmota_config.topic} {cmd}: command unknown to device")
+                    responded.add(cmd.upper())
+                    continue
 
-                    # 17:04:45.530 CMD: setoption4 1
-                    # 17:04:45.535 MQT: stat/tasmota_AB65AA/SETOPTION = {"SetOption4":"ON"}
-                    # 17:04:46.840 CMD: powerdelta
-                    # 17:04:46.846 MQT: stat/tasmota_AB65AA/POWERDELTA = {"PowerDelta1":103}
+                try:
+                    match cmd.upper():
+                        case "RULE1":
+                            td.tasmota_rule1 = TasmotaRule(**answer_value)
+                        case "RULE2":
+                            td.tasmota_rule2 = TasmotaRule(**answer_value)
+                        case "RULE3":
+                            td.tasmota_rule3 = TasmotaRule(**answer_value)
+                        case "TIMEZONE" | "LATITUDE" | "LONGITUDE" | "TIMEDST" | "TIMESTD":
+                            tzconfig.pop(answer_key.lower(), None)
+                            tzconfig[answer_key] = answer_value
+                        case "TELEPERIOD":
+                            td.tasmota_config.teleperiod = answer_value
+                        case "POWERDELTA1":
+                            td.tasmota_config.powerdelta1 = answer_value
+                        case "SETOPTION4":
+                            td.tasmota_config.setoption4 = answer_value
+                        case "TIMER1":
+                            td.tasmota_config.timer1 = TasmotaTimerConfig(**answer_value)
+                        case "TIMER2":
+                            td.tasmota_config.timer2 = TasmotaTimerConfig(**answer_value)
+                        case "TIMER3":
+                            td.tasmota_config.timer3 = TasmotaTimerConfig(**answer_value)
+                        case "TIMER4":
+                            td.tasmota_config.timer4 = TasmotaTimerConfig(**answer_value)
+                        case "OTAURL":
+                            td.tasmota_config.otaurl = answer_value
+                except Exception as e:
+                    warn_logger.warning(f"{td.tasmota_config.topic} {cmd}: unusable answer {answer_value!r}: {e}")
+                    continue
 
-                if result_topic in resp_data:
-                    del resp_data[result_topic]
-                if cmd_res_topic in resp_data:
-                    del resp_data[cmd_res_topic]
-
-                mq.remove_message_callback(sub=result_topic)
-                mq.remove_message_callback(sub=cmd_res_topic)
+                responded.add(cmd.upper())
 
             # logger.debug(f"tzconfig:{get_pretty_dict_json(tzconfig)}")
             if len(tzconfig) > 0:
@@ -481,9 +490,14 @@ class MqttCommander:
                 else:
                     logger.debug("NONE")
 
-                td.tasmota_config.timezoneconfig = TasmotaTimezoneConfig(**tzconfig)
-                logger.debug("NEW TZ CONFIG:")
-                logger.debug(td.tasmota_config.timezoneconfig.model_dump())
+                try:
+                    td.tasmota_config.timezoneconfig = TasmotaTimezoneConfig(**tzconfig)
+                except Exception as e:
+                    warn_logger.warning(f"{td.tasmota_config.topic}: unusable timezone answers {tzconfig!r}: {e}")
+                    responded.difference_update({"TIMEZONE", "LATITUDE", "LONGITUDE", "TIMEDST", "TIMESTD"})
+                else:
+                    logger.debug("NEW TZ CONFIG:")
+                    logger.debug(td.tasmota_config.timezoneconfig.model_dump())
 
             # logger.debug(get_pretty_dict_jsonnosort(td.model_dump(mode="python", exclude_none=False, exclude_defaults=False, by_alias=False)))
 
@@ -580,15 +594,16 @@ class MqttCommander:
     ) -> List[TasmotaDevice]:
         """Ensure timezone-related settings are aligned on online devices.
 
-        Builds the appropriate command/value lists and delegates to
-        `send_cmds_to_online_tasmotas`.
+        Only devices whose known timezone differs from ``timezoneconfig.timezone`` are sent the
+        configuration via `send_cmds_to_online_tasmotas`.
 
         Args:
             online_tasmotas: Devices assumed to be online.
             timezoneconfig: Desired timezone configuration; defaults to project standard.
 
         Returns:
-            list[TasmotaDevice]: Devices after applying the timezone update.
+            list[TasmotaDevice]: The devices the update was sent to; empty if none needed it (then
+            nothing is sent). Devices with unknown timezone are skipped.
         """
         logger = self.__class__.logger
         timezoneconfig = timezoneconfig or TasmotaTimezoneConfig(
@@ -599,36 +614,36 @@ class MqttCommander:
             timezone=99,
         )
 
-        assert timezoneconfig is not None
-
-        to_be_updated_tasmotas: List[TasmotaDevice] = []
+        target_timezone = timezoneconfig.timezone
+        values: List[str | float | dict | int] | None = timezoneconfig.as_tasmota_command_list()
 
         to_be_sent_commands: List[str] = ["Latitude", "Longitude", "TimeDST", "TimeSTD", "TimeZone"]
+        to_be_updated_tasmotas: List[TasmotaDevice] = []
         values_to_send: list[list[str | float | dict | int] | None] = []
 
         for tdo in online_tasmotas:
-            assert tdo.tasmota_config is not None and tdo.tasmota_config.timezoneconfig is not None
+            if tdo.tasmota_config is None or not tdo.is_online():
+                continue
 
-            if tdo.is_online() and tdo.tasmota_config.timezoneconfig.timezone != 99:
+            tzc = tdo.tasmota_config.timezoneconfig
+            if tzc is None or tzc.timezone is None:
+                logger.debug(f"TIMEZONE unknown for {tdo.tasmota_config.topic}, not touching it")
+                continue
+
+            if str(tzc.timezone) != str(target_timezone):
                 logger.debug(
-                    f"TIMEZONE is off for {tdo.tasmota_config.device_name} -> {tdo.tasmota_config.topic} -> TIMEZONE={tdo.tasmota_config.timezoneconfig.timezone}"
+                    f"TIMEZONE is off for {tdo.tasmota_config.device_name} -> {tdo.tasmota_config.topic} -> TIMEZONE={tzc.timezone} (want {target_timezone})"
                 )
                 to_be_updated_tasmotas.append(tdo)
-                values_to_send.append(timezoneconfig.as_tasmota_command_list())
-                # WAS:
-                # values_to_send.append(
-                #                 [
-                #                     53.6437753,
-                #                     9.8940783,
-                #                     "0,0,3,1,1,120",
-                #                     "0,0,10,1,1,60",
-                #                     99
-                #                 ]
-                #             )
+                values_to_send.append(values)
 
-        return self.send_cmds_to_online_tasmotas(
-            tasmotas=online_tasmotas, to_be_used_commands=to_be_sent_commands, values_to_send=values_to_send
+        if not to_be_updated_tasmotas:
+            return []
+
+        self.send_cmds_to_online_tasmotas(
+            tasmotas=to_be_updated_tasmotas, to_be_used_commands=to_be_sent_commands, values_to_send=values_to_send
         )
+        return to_be_updated_tasmotas
 
     def update_online_tasmotas(self, tasmotas: List[TasmotaDevice]) -> List[TasmotaDevice]:
         """Query a set of devices and return only those that are online with fresh data.
@@ -669,22 +684,35 @@ class MqttCommander:
         return tasmota_online
 
     def read_tasmotas_from_file_update_save_to_file(
-        self, tasmota_json_dir: Path | None = None, timezone: tzinfo = pytz.timezone("Europe/Berlin")
-    ) -> None:
+        self,
+        tasmota_json_dir: Path | None = None,
+        timezone: tzinfo = pytz.timezone("Europe/Berlin"),
+        retained_msgs_receive_grace_ms: int = 2_000,
+    ) -> Path | None:
         """Read Tasmota devices from the latest snapshot, update their state, and save.
 
+        Only query commands are sent to the devices. The new snapshot is written into the
+        directory the previous one was read from.
+
         Args:
-            tasmota_json_dir: Directory containing Tasmota device snapshots.
+            tasmota_json_dir: Directory containing Tasmota device snapshots; defaults to
+                `default_tasmota_json_dir()`.
             timezone: Timezone for timestamp handling.
+            retained_msgs_receive_grace_ms: Time to wait for retained LWT messages in milliseconds.
+
+        Returns:
+            Path | None: The file written, or ``None`` if there was no snapshot to start from.
         """
         logger = self.__class__.logger
+
+        tasmota_json_dir = tasmota_json_dir or default_tasmota_json_dir()
 
         tds: List[TasmotaDevice] | None = read_tasmotas_from_latest_file(
             tasmota_json_dir=tasmota_json_dir, timezone=timezone
         )
 
         if not tds:
-            return
+            return None
 
         tds_dumps: List[str] = [
             get_pretty_dict_json_no_sort(
@@ -694,12 +722,20 @@ class MqttCommander:
         ]
 
         online_tasmotas: List[TasmotaDevice] = self.filter_online_tasmotas_from_retained(
-            all_tasmotas=tds, update_lwt_current_value=True
+            all_tasmotas=tds,
+            update_lwt_current_value=True,
+            retained_msgs_receive_grace_ms=retained_msgs_receive_grace_ms,
         )
 
         updated_tasmotas: List[TasmotaDevice] = self.update_online_tasmotas(
             tasmotas=online_tasmotas
         )  # das update_online_tasmots macht AUCH ein inline update -> tds[X] wird aktualisiert...
+
+        latest_file = _latest_snapshot_file(tasmota_json_dir)
+        now = datetime.now(tz=timezone)
+        fallback_ts = _file_mtime(latest_file, timezone) if latest_file else now
+        for td in tds:
+            self._mark_query_state(td, previous=td, now=now, fallback_last_queried=fallback_ts, always_stale=True)
 
         for index, td in enumerate(tds):
             mydump: str = get_pretty_dict_json_no_sort(
@@ -709,7 +745,12 @@ class MqttCommander:
 
             diff_str: StringIO = StringIO()
             changecount: int = 0
-            for l in difflib.unified_diff(previous_data, mydump, fromfile=f"PREVIOUS", tofile=f"UPDATED"):
+            for l in difflib.unified_diff(
+                previous_data.splitlines(keepends=True),
+                mydump.splitlines(keepends=True),
+                fromfile=f"PREVIOUS",
+                tofile=f"UPDATED",
+            ):
                 diff_str.write(l)
                 changecount += 1
 
@@ -721,7 +762,105 @@ class MqttCommander:
             else:
                 logger.debug(f"{td.tasmota_config.topic} -> NOTHING CHANGED.")
 
-        write_tasmota_devices_file(tasmotas=tds)
+        return write_tasmota_devices_file(tasmotas=tds, tasmota_json_dir=tasmota_json_dir, timezone=timezone)
+
+    def snapshot_tasmotas(
+        self,
+        tasmota_json_dir: Path | None = None,
+        timezone: tzinfo = pytz.timezone("Europe/Berlin"),
+        retained_msgs_receive_grace_ms: int = 2_000,
+        from_latest_file: bool = False,
+        noisy: bool = False,
+        noisy_lowerlevel: bool = False,
+        carry_over: bool = True,
+    ) -> tuple[Path, List[TasmotaDevice]] | None:
+        """Write a fresh snapshot of all Tasmota devices including their rules and timers.
+
+        Read-only with respect to device configuration: the devices only receive query commands
+        (see `update_online_tasmotas`). Data that could not be read from a device in this run is
+        carried over and the entry marked ``stale``:
+
+        - default mode: from the latest previous snapshot in the directory (matched by topic, then
+          MAC), unless ``carry_over`` is False; an unreadable previous file only logs a warning.
+        - ``from_latest_file``: the entries of that file are kept as they are.
+
+        A device counts as refreshed if it answered all three Rule queries; fields whose query went
+        unanswered (offline, timeout, unknown command) are carried over individually.
+
+        Args:
+            tasmota_json_dir: Target directory (and, with ``from_latest_file``, source directory);
+                defaults to `default_tasmota_json_dir()`.
+            timezone: Timezone used for the snapshot filename.
+            retained_msgs_receive_grace_ms: Time to wait for retained messages in milliseconds.
+            from_latest_file: Start from the latest snapshot file instead of fresh discovery.
+            noisy: Enable high-level debug logging.
+            noisy_lowerlevel: Enable lower-level debug logging when reading retained.
+            carry_over: Default mode only: carry over unrefreshed data from the previous snapshot.
+
+        Returns:
+            tuple[Path, list[TasmotaDevice]] | None: Written file and the devices in it, or ``None``
+            if ``from_latest_file`` was requested but no snapshot exists.
+        """
+        tasmota_json_dir = tasmota_json_dir or default_tasmota_json_dir()
+
+        if from_latest_file:
+            fp = self.read_tasmotas_from_file_update_save_to_file(
+                tasmota_json_dir=tasmota_json_dir,
+                timezone=timezone,
+                retained_msgs_receive_grace_ms=retained_msgs_receive_grace_ms,
+            )
+            if fp is None:
+                return None
+            tds = read_tasmotas_from_latest_file(tasmota_json_dir=tasmota_json_dir, timezone=timezone) or []
+            return fp, tds
+
+        tds = self.get_all_tasmota_devices_from_retained(
+            retained_msgs_receive_grace_ms=retained_msgs_receive_grace_ms,
+            noisy=noisy,
+            noisy_lowerlevel=noisy_lowerlevel,
+        )
+        previous = _read_previous_snapshot(tasmota_json_dir, timezone) if carry_over else None
+        online = [td for td in tds if td.tasmota_config is not None and td.is_online()]
+        self.update_online_tasmotas(tasmotas=online)  # updates the objects in tds inline
+
+        now = datetime.now(tz=timezone)
+        for td in tds:
+            prev_td = _match_previous(td, previous[0]) if previous else None
+            self._mark_query_state(
+                td, previous=prev_td, now=now, fallback_last_queried=previous[1] if previous else now
+            )
+
+        fp = write_tasmota_devices_file(tasmotas=tds, tasmota_json_dir=tasmota_json_dir, noisy=noisy, timezone=timezone)
+        return fp, tds
+
+    def _mark_query_state(
+        self,
+        td: TasmotaDevice,
+        previous: TasmotaDevice | None,
+        now: datetime,
+        fallback_last_queried: datetime,
+        always_stale: bool = False,
+    ) -> None:
+        """Carry over unanswered fields and set ``last_queried``/``stale`` after a query round.
+
+        Args:
+            td: Device to update in place.
+            previous: Earlier entry to take unanswered fields from (``td`` itself for in-place files).
+            now: Timestamp for freshly refreshed devices.
+            fallback_last_queried: ``last_queried`` for carried data whose source has none.
+            always_stale: Mark unrefreshed devices stale even if nothing was carried.
+        """
+        topic = td.tasmota_config.topic if td.tasmota_config else None
+        responded = self.responded_commands.get(str(topic), set())
+        refreshed = {"RULE1", "RULE2", "RULE3"} <= responded
+        carried = carry_over_queried_data(td, previous, responded) if previous is not None else False
+
+        if carried or (always_stale and not refreshed):
+            td.stale = True
+            td.last_queried = (previous.last_queried if previous else None) or td.last_queried or fallback_last_queried
+        elif refreshed:
+            td.stale = False
+            td.last_queried = now
 
     def get_all_tasmota_devices_from_retained(
         self,
@@ -827,20 +966,26 @@ class MqttCommander:
         return ret
 
     def filter_online_tasmotas_from_retained(
-        self, all_tasmotas: List[TasmotaDevice], update_lwt_current_value: bool = True
+        self,
+        all_tasmotas: List[TasmotaDevice],
+        update_lwt_current_value: bool = True,
+        retained_msgs_receive_grace_ms: int = 2_000,
     ) -> List[TasmotaDevice]:
         """Return only those devices from the list that are currently online.
 
         Args:
             all_tasmotas: Devices to filter.
             update_lwt_current_value: If True, update objects' LWT with current retained values.
+            retained_msgs_receive_grace_ms: Time to wait for retained messages in milliseconds.
 
         Returns:
             list[TasmotaDevice]: Online devices.
         """
         logger = self.__class__.logger
 
-        all_online_tasmotas: List[TasmotaDevice] = self.get_all_tasmota_devices_from_retained()
+        all_online_tasmotas: List[TasmotaDevice] = self.get_all_tasmota_devices_from_retained(
+            retained_msgs_receive_grace_ms=retained_msgs_receive_grace_ms
+        )
 
         online_topics: Dict[str, Literal["Online", "Offline"] | None] = {}
 
@@ -867,32 +1012,172 @@ class MqttCommander:
         return ret
 
 
+def _wait_for_command_answer(
+    cond: threading.Condition, received: List[MWMqttMessage], cmd: str, deadline: float
+) -> tuple[Literal["ok", "unknown"], str, Any] | None:
+    """Wait until one of the collected messages answers a command.
+
+    Args:
+        cond: Condition notified whenever ``received`` grows.
+        received: Messages collected so far (appended to under ``cond``).
+        cmd: Command name as sent, e.g. ``RULE1``.
+        deadline: ``time.monotonic()`` value after which to give up.
+
+    Returns:
+        tuple | None: ``("ok", key, value)`` for the first dict message carrying the command's key
+        (case-insensitive), ``("unknown", "", None)`` for ``{"Command": "Unknown"}``, or ``None``
+        if nothing matched before the deadline.
+    """
+    idx = 0
+    with cond:
+        while True:
+            while idx < len(received):
+                value = received[idx].value
+                idx += 1
+                if not isinstance(value, dict):
+                    continue
+                for key, val in value.items():
+                    if isinstance(key, str) and key.lower() == cmd.lower():
+                        return "ok", key, val
+                if str(value.get("Command", "")).lower() == "unknown":
+                    return "unknown", "", None
+                if cmd.upper() not in _KNOWN_QUERY_COMMANDS:
+                    return "ok", cmd, value
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            cond.wait(timeout=remaining)
+
+
+_QUERY_FIELDS: List[tuple[tuple[str, ...], str, str]] = [
+    (("RULE1",), "device", "tasmota_rule1"),
+    (("RULE2",), "device", "tasmota_rule2"),
+    (("RULE3",), "device", "tasmota_rule3"),
+    (("TIMEZONE", "LATITUDE", "LONGITUDE", "TIMEDST", "TIMESTD"), "config", "timezoneconfig"),
+    (("TELEPERIOD",), "config", "teleperiod"),
+    (("POWERDELTA1",), "config", "powerdelta1"),
+    (("SETOPTION4",), "config", "setoption4"),
+    (("TIMER1",), "config", "timer1"),
+    (("TIMER2",), "config", "timer2"),
+    (("TIMER3",), "config", "timer3"),
+    (("TIMER4",), "config", "timer4"),
+    (("OTAURL",), "config", "otaurl"),
+]
+
+
+def carry_over_queried_data(target: TasmotaDevice, previous: TasmotaDevice, responded: Set[str]) -> bool:
+    """Copy fields filled by live queries from ``previous`` where the query went unanswered.
+
+    Args:
+        target: Device entry to update in place.
+        previous: Earlier entry of the same device; may be ``target`` itself.
+        responded: Upper-case command names the device answered in this run.
+
+    Returns:
+        bool: True if at least one field with data was carried over.
+    """
+    carried = False
+    for cmds, scope, attr in _QUERY_FIELDS:
+        if all(c in responded for c in cmds):
+            continue
+        src = previous if scope == "device" else previous.tasmota_config
+        dst = target if scope == "device" else target.tasmota_config
+        if src is None or dst is None:
+            continue
+        value = getattr(src, attr)
+        if value is None:
+            continue
+        if src is not dst:
+            setattr(dst, attr, copy.deepcopy(value))
+        carried = True
+    return carried
+
+
+def _file_mtime(fp: Path, timezone: tzinfo) -> datetime:
+    return datetime.fromtimestamp(os.stat(fp).st_mtime, tz=timezone)
+
+
+def _latest_snapshot_file(tasmota_json_dir: Path) -> Path | None:
+    if not tasmota_json_dir.exists():
+        return None
+    files = list(tasmota_json_dir.glob("tasmota_devices_*json"))
+    return max(files, key=lambda p: os.stat(p).st_mtime) if files else None
+
+
+def _read_previous_snapshot(tasmota_json_dir: Path, timezone: tzinfo) -> tuple[List[TasmotaDevice], datetime] | None:
+    """Read the latest snapshot for carry-over; problems are logged, never raised."""
+    fp = _latest_snapshot_file(tasmota_json_dir)
+    if fp is None:
+        return None
+    try:
+        data = json.loads(fp.read_text())
+        if not isinstance(data, list):
+            raise ValueError("top level is not a list")
+        return [TasmotaDevice(**d) for d in data], _file_mtime(fp, timezone)
+    except Exception as e:
+        glogger.warning(f"Previous snapshot {fp} unreadable, continuing without carry-over: {e}")
+        return None
+
+
+def _match_previous(td: TasmotaDevice, previous: List[TasmotaDevice]) -> TasmotaDevice | None:
+    """Find the entry of ``td`` in ``previous`` by topic, falling back to MAC."""
+    if td.tasmota_config is None:
+        return None
+    topic, mac = td.tasmota_config.topic, td.tasmota_config.mac
+    if topic:
+        for p in previous:
+            if p.tasmota_config and p.tasmota_config.topic == topic:
+                return p
+    if mac:
+        for p in previous:
+            if p.tasmota_config and p.tasmota_config.mac == mac:
+                return p
+    return None
+
+
+def default_tasmota_json_dir() -> Path:
+    """Return the default snapshot directory shared by reading and writing.
+
+    A repository checkout (``pyproject.toml`` next to the package, also true for editable
+    installs) uses the package-adjacent ``tasmotas`` directory, an installed package uses
+    ``~/.tasmotacommander/tasmotas``.
+
+    Returns:
+        Path: The directory; it is not created here.
+    """
+    package_dir: Path = Path(__file__).parent.resolve()
+    if (package_dir.parent / "pyproject.toml").exists():
+        return package_dir / "tasmotas"
+    return Path.home() / ".tasmotacommander" / "tasmotas"
+
+
 def write_tasmota_devices_file(
     tasmotas: List[TasmotaDevice],
     fp: Path | None = None,
     noisy: bool = False,
     timezone: tzinfo = pytz.timezone("Europe/Berlin"),
+    tasmota_json_dir: Path | None = None,
 ) -> Path:
     """Write discovered devices to a timestamped JSON file.
 
     Args:
         tasmotas: Devices to serialize.
-        fp: Optional file path; if not provided a path under ``tasmotas`` is created.
+        fp: Optional explicit file path; takes precedence over ``tasmota_json_dir``.
         noisy: Whether to log the generated JSON for each device.
         timezone: Timezone used to build the timestamped filename.
+        tasmota_json_dir: Target directory for a timestamped file; defaults to
+            `default_tasmota_json_dir()`. Created if missing.
 
     Returns:
         Path: The file path written.
     """
     logger = glogger.bind(skiplog=not noisy)
     if fp is None:
-        fp = Path(__file__)
-        fp = Path(fp.parent.resolve(), "tasmotas")
-        if not fp.exists():
-            fp.mkdir()
+        target_dir = tasmota_json_dir or default_tasmota_json_dir()
+        target_dir.mkdir(parents=True, exist_ok=True)
 
         now: datetime = datetime.now(tz=timezone)
-        fp = Path(fp, f"tasmota_devices_{now:%d-%m-%Y_%H%M%S}.json")
+        fp = Path(target_dir, f"tasmota_devices_{now:%d-%m-%Y_%H%M%S}.json")
 
     with open(fp, "w") as fout:
         fout.write("[\n")
@@ -924,7 +1209,7 @@ def read_tasmotas_from_latest_file(
     """Read the most recent tasmota devices JSON file.
 
     Args:
-        tasmota_json_dir: Directory containing JSON snapshots; defaults to package ``tasmotas`` dir or ``~/.tasmotacommander/tasmotas`` for installed modules.
+        tasmota_json_dir: Directory containing JSON snapshots; defaults to `default_tasmota_json_dir()`.
         timezone: Timezone for pretty timestamp display.
         noisy: If True, log discovered files with their timestamps.
 
@@ -934,12 +1219,7 @@ def read_tasmotas_from_latest_file(
     logger = glogger.bind(skiplog=not noisy)
 
     if tasmota_json_dir is None:
-        tasmota_json_dir = Path(__file__).parent.resolve()
-        if tasmota_json_dir.name != "mqttcommander":
-            # presumably install via pypi as module
-            tasmota_json_dir = Path(Path.home(), ".tasmotacommander")
-
-        tasmota_json_dir = Path(tasmota_json_dir, "tasmotas")
+        tasmota_json_dir = default_tasmota_json_dir()
 
     if not tasmota_json_dir.exists():
         tasmota_json_dir.mkdir(parents=True)

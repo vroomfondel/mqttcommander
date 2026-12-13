@@ -429,7 +429,38 @@ mqttcommander \
 mqttcommander \
   --host broker --port 1883 --username user --password pass \
   readfromfile --tasmota-json-dir /path/to/snapshots --timezone Europe/Berlin
+
+# 6) Write a fresh snapshot (backup) of all devices including Rule1..3 and timers
+#    Query-only: devices only receive status/query commands, no settings are changed.
+#    Default: discover devices from retained messages, query the online ones, write a new file.
+mqttcommander \
+  --host broker --port 1883 --username user --password pass \
+  snapshot --tasmota-json-dir /path/to/snapshots
+
+# start from the latest snapshot file instead (offline devices keep their old data):
+mqttcommander \
+  --host broker --port 1883 --username user --password pass \
+  snapshot --from-latest-file --tasmota-json-dir /path/to/snapshots
+
+# default mode without carrying over data of offline devices from the previous snapshot:
+mqttcommander \
+  --host broker --port 1883 --username user --password pass \
+  snapshot --no-carry-over --tasmota-json-dir /path/to/snapshots
 ```
+
+Without `--tasmota-json-dir`, snapshots go to `~/.tasmotacommander/tasmotas` for a PyPI install
+(the package-adjacent `tasmotas` directory in a repository checkout); `readfromfile` uses the same default.
+
+Each device entry carries `last_queried` (when its rules, timers and settings were last actually read from
+the device) and `stale`. A device counts as refreshed if it answered all three Rule queries; then it gets
+`last_queried` = now and `stale: false` (unless single fields still had to be carried over, see below). Everything that could not be read in this run (device offline, no
+matching answer within 10 s per command, command unknown) is carried over from the latest previous snapshot in the
+target directory (matched by topic, then MAC): Rule1..3, timezone/latitude/longitude/DST/STD, TelePeriod,
+PowerDelta1, SetOption4, Timer1..4 and OtaUrl. The entry is then marked `stale: true` and keeps the previous
+`last_queried` (the snapshot file's modification time if the old file has none). A device without previous data
+stays `stale: false` with `last_queried: null`. An unreadable previous file only logs a warning. With
+`--from-latest-file`, devices not refreshed in this run are marked stale in the same way. The CLI logs the stale
+counts and one line per stale device.
 
 When running inside Docker, use `--entrypoint mqttcommander` as shown above, and pass the same flags.
 

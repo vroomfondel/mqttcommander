@@ -4,7 +4,7 @@ This package provides tools to manage Tasmota devices via MQTT, including
 discovery, configuration updates, and firmware management.
 """
 
-__version__ = "0.0.7"
+__version__ = "0.0.8"
 
 import os
 import sys
@@ -76,6 +76,7 @@ def configure_loguru_default_with_skiplog_filter(
 
 from .tasmotacommander import (
     MqttCommander,
+    default_tasmota_json_dir,
     read_tasmotas_from_latest_file,
     write_tasmota_devices_file,
     TASMOTA_DEFAULT_TOPICS,

@@ -35,6 +35,8 @@ def _run(
     noisy: Optional[bool] = None,
     noisy_lowerlevel: Optional[bool] = None,
     dry_run: Optional[bool] = None,
+    from_latest_file: Optional[bool] = None,
+    no_carry_over: Optional[bool] = None,
 ) -> None:
     """Execute the requested CLI action.
 
@@ -50,6 +52,7 @@ def _run(
             - ``list-online``: Filter online devices from retained data and print them.
             - ``send-cmd``: Send a command to all online devices.
             - ``trigger-lwt-send``: Trigger LWT Online for all offline devices using Publish2 command.
+            - ``snapshot``: Write a fresh snapshot file of all devices including rules (query-only).
         command: Command name for ``send-cmd`` (e.g. ``Power``). Required when ``action`` is ``send-cmd``.
         value: Value to send for ``send-cmd``
         tasmota_json_dir: Directory to read Tasmota device snapshots from when ``action`` is
@@ -61,6 +64,9 @@ def _run(
         noisy: If ``True``, print/log additional information while receiving retained messages.
         noisy_lowerlevel: If ``True``, print/log lower-level debug info.
         dry_run: If ``True``, perform a dry run for actions that modify state.
+        from_latest_file: For ``snapshot``: start from the latest snapshot file instead of fresh discovery.
+        no_carry_over: For ``snapshot`` in default mode: do not carry over data of unrefreshed devices
+            from the previous snapshot.
     """
     mqttcommander.configure_loguru_default_with_skiplog_filter()
     logger.enable("mqttcommander")
@@ -187,6 +193,37 @@ def _run(
                         cmd_payload = f"tele/{topic}/LWT Online"
                         logger.info(f"Sending to {cmd_topic}: {cmd_payload}")
                         comm.mqttclient.publish_one(topic=cmd_topic, value=cmd_payload)
+        case "snapshot":
+            tz = pytz.timezone(timezone_name) if timezone_name else pytz.timezone("Europe/Berlin")
+            retained_msgs_receive_grace_s = retained_msgs_receive_grace_s or 5
+            result = comm.snapshot_tasmotas(
+                tasmota_json_dir=tasmota_json_dir,
+                timezone=tz,
+                retained_msgs_receive_grace_ms=retained_msgs_receive_grace_s * 1000,
+                from_latest_file=bool(from_latest_file),
+                carry_over=not no_carry_over,
+                noisy=bool(noisy),
+                noisy_lowerlevel=bool(noisy_lowerlevel),
+            )
+            if result is None:
+                raise SystemExit("No snapshot file found to start from (--from-latest-file)")
+
+            fp, snap = result
+            with_rules = sum(
+                1
+                for d in snap
+                if any(r is not None and r.rules for r in (d.tasmota_rule1, d.tasmota_rule2, d.tasmota_rule3))
+            )
+            stale = [d for d in snap if d.stale]
+            refreshed = sum(1 for d in snap if not d.stale and d.last_queried is not None)
+            logger.info(
+                f"Snapshot written to {fp}: total={len(snap)} online={sum(1 for d in snap if d.is_online())} "
+                f"with_rules={with_rules} refreshed={refreshed} stale={len(stale)} "
+                f"no_data={len(snap) - len(stale) - refreshed}"
+            )
+            for d in stale:
+                name = d.tasmota_config.topic or d.tasmota_config.device_name if d.tasmota_config else None
+                logger.info(f"  stale: {name} last_queried={d.last_queried}")
         case _:
             raise SystemExit(f"Unknown action: {action}")
 
@@ -327,6 +364,62 @@ def main(argv: Optional[List[str]] = None) -> None:
         help='Disable actual sending upgrade - enable "dry run"',
     )
 
+    p_snap = sub.add_parser(
+        "snapshot",
+        help="Write a fresh snapshot file of all tasmota devices including Rule1..3 (query-only)",
+        description=(
+            "Discovers devices from retained messages, queries the online ones (query commands only, "
+            "no settings are changed) and writes a timestamped tasmota_devices_*.json into "
+            "--tasmota-json-dir. Data that could not be read from a device in this run is carried over from "
+            "the previous snapshot and the entry is marked stale (with last_queried)."
+        ),
+    )
+    p_snap.add_argument(
+        "--from-latest-file",
+        action="store_true",
+        default=False,
+        help="Start from the latest snapshot file instead of fresh discovery; offline devices keep their old data",
+    )
+    p_snap.add_argument(
+        "--no-carry-over",
+        action="store_true",
+        default=False,
+        help="Default mode: do not carry over data of offline/unanswering devices from the previous snapshot",
+    )
+    p_snap.add_argument(
+        "--tasmota-json-dir",
+        type=Path,
+        default=None,
+        help="Directory for tasmota_devices_*.json snapshots (default: package tasmotas dir in a checkout, "
+        "else ~/.tasmotacommander/tasmotas)",
+    )
+    p_snap.add_argument(
+        "--timezone",
+        dest="timezone_name",
+        type=str,
+        default=None,
+        help="Timezone name for the snapshot filename, e.g. Europe/Berlin (defaults to Europe/Berlin)",
+    )
+    p_snap.add_argument(
+        "--grace-s",
+        dest="retained_msgs_receive_grace_s",
+        type=int,
+        default=None,
+        help="Time window in seconds to receive retained messages (default: 5)",
+    )
+    p_snap.add_argument(
+        "--noisy",
+        action="store_true",
+        default=False,
+        help="Enable verbose output while processing received retained messages",
+    )
+    p_snap.add_argument(
+        "--noisy_lowerlevel",
+        action="store_true",
+        default=False,
+        help="Enable verbose output while receiving retained messages",
+    )
+
     args = parser.parse_args(argv)  # argv wird hier verwendet
 
     _run(
@@ -343,6 +436,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         noisy=getattr(args, "noisy", None),
         noisy_lowerlevel=getattr(args, "noisy_lowerlevel", None),
         dry_run=getattr(args, "dry_run", None),
+        from_latest_file=getattr(args, "from_latest_file", None),
+        no_carry_over=getattr(args, "no_carry_over", None),
     )
 
 
